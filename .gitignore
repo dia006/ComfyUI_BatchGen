@@ -221,3 +221,10 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# Working stuff
+workflow_api.json
+input/
+output/
+failed/
+processed/

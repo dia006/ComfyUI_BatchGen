@@ -224,7 +224,6 @@ __marimo__/
 
 # Working stuff
 *.txt
-workflow_api.json
 input/
 output/
 failed/

@@ -39,8 +39,9 @@ DEFAULT_DURATION_SECONDS = 10
 # 17*k + 5. This setting rounds the requested duration UP to a valid length.
 FPS = 24
 
-# Keep the short edge at 768px. Both dimensions are rounded to multiples of 32.
-SHORT_EDGE_PIXELS = 768
+# ResolutionSelector target area in megapixels (used by ResolutionSelector
+# when present in workflow_api.json and for fallback dimension calculation).
+TARGET_MEGAPIXELS = 0.40
 DIMENSION_MULTIPLE = 32
 
 # If True, permanently delete the source image after a verified video is saved.
@@ -50,6 +51,7 @@ DELETE_IMAGE_AFTER_SUCCESS = False
 # Optional explicit ComfyUI API node IDs. Leave as None for auto-detection.
 H3_NODE_ID: str | None = None
 IMAGE_NODE_ID: str | None = None
+RESOLUTION_SELECTOR_NODE_ID: str | None = "115"
 
 # ComfyUI request / polling behavior.
 REQUEST_TIMEOUT_SECONDS = 60
@@ -81,11 +83,22 @@ SESSION = requests.Session()
 
 
 # =============================================================================
-# FILE NAME PARSING AND PROMPT SELECTION
+# FILE NAME PARSING, ASPECT RATIO AND PROMPT SELECTION
 # =============================================================================
 
 IMAGE_NAME_RE = re.compile(r"^(?P<w>\d+)_(?P<h>\d+)_(?P<id>.+)$")
 DURATION_PROMPT_RE = re.compile(r"^(?P<seconds>\d+)s_(?P<id>.+)$")
+
+ASPECT_RATIO_PRESETS: dict[tuple[int, int], str] = {
+    (1, 1): "1:1 (Square)",
+    (3, 4): "3:4 (Portrait Standard)",
+    (4, 3): "4:3 (Landscape Standard)",
+    (9, 16): "9:16 (Portrait)",
+    (16, 9): "16:9 (Landscape)",
+    (2, 3): "2:3 (Portrait)",
+    (3, 2): "3:2 (Landscape)",
+    (21, 9): "21:9 (Ultrawide)",
+}
 
 
 def parse_image_name(image_path: Path) -> tuple[int, int, str]:
@@ -106,20 +119,29 @@ def parse_image_name(image_path: Path) -> tuple[int, int, str]:
     return ratio_w, ratio_h, identifier
 
 
-def dimensions_for_ratio(ratio_w: int, ratio_h: int) -> tuple[int, int]:
-    """Calculate dimensions with requested aspect ratio, 768px short edge, mod 32."""
-    if ratio_w >= ratio_h:
-        raw_w = SHORT_EDGE_PIXELS * ratio_w / ratio_h
-        raw_h = SHORT_EDGE_PIXELS
-    else:
-        raw_w = SHORT_EDGE_PIXELS
-        raw_h = SHORT_EDGE_PIXELS * ratio_h / ratio_w
+def aspect_ratio_label(ratio_w: int, ratio_h: int) -> str:
+    """Map an image's <w>_<h> aspect ratio to ResolutionSelector preset text."""
+    divisor = math.gcd(ratio_w, ratio_h)
+    norm = (ratio_w // divisor, ratio_h // divisor)
+    if norm in ASPECT_RATIO_PRESETS:
+        return ASPECT_RATIO_PRESETS[norm]
+    return f"{norm[0]}:{norm[1]}"
+
+
+def dimensions_for_megapixels(
+    ratio_w: int,
+    ratio_h: int,
+    megapixels: float = TARGET_MEGAPIXELS,
+    multiple: int = DIMENSION_MULTIPLE,
+) -> tuple[int, int]:
+    """Compute (width, height) matching aspect ratio and megapixels, snapped to multiple."""
+    target_pixels = megapixels * 1_000_000
+    scale = math.sqrt(target_pixels / (ratio_w * ratio_h))
+    raw_w = ratio_w * scale
+    raw_h = ratio_h * scale
 
     def round_to_multiple(value: float) -> int:
-        return max(
-            DIMENSION_MULTIPLE,
-            int(round(value / DIMENSION_MULTIPLE) * DIMENSION_MULTIPLE),
-        )
+        return max(multiple, int(round(value / multiple) * multiple))
 
     return round_to_multiple(raw_w), round_to_multiple(raw_h)
 
@@ -274,6 +296,21 @@ def find_image_node(workflow: dict[str, Any], h3_node_id: str) -> str:
     )
 
 
+def find_resolution_selector_node(workflow: dict[str, Any]) -> str | None:
+    if RESOLUTION_SELECTOR_NODE_ID is not None:
+        node = workflow.get(RESOLUTION_SELECTOR_NODE_ID)
+        if isinstance(node, dict) and node_class(node) == "ResolutionSelector":
+            return RESOLUTION_SELECTOR_NODE_ID
+        return None
+
+    candidates = [
+        node_id
+        for node_id, node in workflow.items()
+        if node_class(node) == "ResolutionSelector"
+    ]
+    return candidates[0] if candidates else None
+
+
 def resolve_primitive_target(
     workflow: dict[str, Any],
     node_id: str,
@@ -296,7 +333,6 @@ def resolve_primitive_target(
         if inputs:
             return node_id, next(iter(inputs.keys()))
 
-    # Common math expression wiring: values.a -> PrimitiveFloat
     if cls == "ComfyMathExpression":
         for key in ("values.a", "a"):
             link_id = linked_node_id(inputs.get(key))
@@ -350,15 +386,77 @@ def set_workflow_widget(
     inputs[input_name] = value
 
 
+def configure_resolution_selector(
+    workflow: dict[str, Any],
+    h3_id: str,
+    ratio_w: int,
+    ratio_h: int,
+    width: int,
+    height: int,
+) -> str:
+    """Configure ResolutionSelector if present in API workflow, else fallback."""
+    selector_id = find_resolution_selector_node(workflow)
+    ratio_label = aspect_ratio_label(ratio_w, ratio_h)
+    h3_inputs = workflow[h3_id].setdefault("inputs", {})
+
+    if selector_id is not None:
+        selector_inputs = workflow[selector_id].setdefault("inputs", {})
+
+        for key in ("aspect_ratio", "ratio"):
+            if key in selector_inputs and not isinstance(selector_inputs[key], list):
+                selector_inputs[key] = ratio_label
+                break
+
+        for key in ("megapixels", "mp"):
+            if key in selector_inputs and not isinstance(selector_inputs[key], list):
+                selector_inputs[key] = float(TARGET_MEGAPIXELS)
+                break
+
+        for key in ("multiple", "resolution_steps"):
+            if key in selector_inputs and not isinstance(selector_inputs[key], list):
+                selector_inputs[key] = int(DIMENSION_MULTIPLE)
+                break
+
+        # If width/height on H3 are unlinked literals, keep them in sync too.
+        for key in ("width", "aspect_width"):
+            if key in h3_inputs and not isinstance(h3_inputs[key], list):
+                h3_inputs[key] = width
+                break
+        for key in ("height", "aspect_height"):
+            if key in h3_inputs and not isinstance(h3_inputs[key], list):
+                h3_inputs[key] = height
+                break
+
+        return f"ResolutionSelector {selector_id} (aspect_ratio={ratio_label!r}, megapixels={TARGET_MEGAPIXELS})"
+
+    # Fallback when ResolutionSelector is omitted from workflow_api.json.
+    for key in ("width", "aspect_width"):
+        if key in h3_inputs:
+            set_workflow_widget(
+                h3_id, key, width, f"H3 node {h3_id}", workflow, allow_replace_link=True
+            )
+            break
+    for key in ("height", "aspect_height"):
+        if key in h3_inputs:
+            set_workflow_widget(
+                h3_id, key, height, f"H3 node {h3_id}", workflow, allow_replace_link=True
+            )
+            break
+
+    return f"fallback H3 {h3_id} ({width}x{height})"
+
+
 def configure_workflow(
     base_workflow: dict[str, Any],
     uploaded_image_name: str,
     prompt: str,
+    ratio_w: int,
+    ratio_h: int,
     width: int,
     height: int,
     duration_seconds: int,
     frame_count: int,
-) -> dict[str, Any]:
+) -> tuple[dict[str, Any], str]:
     workflow = copy.deepcopy(base_workflow)
 
     h3_id = find_h3_node(workflow)
@@ -380,29 +478,14 @@ def configure_workflow(
         workflow,
     )
 
-    for key in ("width", "aspect_width"):
-        if key in workflow[h3_id].get("inputs", {}):
-            set_workflow_widget(
-                h3_id,
-                key,
-                width,
-                f"H3 node {h3_id}",
-                workflow,
-                allow_replace_link=True,
-            )
-            break
-
-    for key in ("height", "aspect_height"):
-        if key in workflow[h3_id].get("inputs", {}):
-            set_workflow_widget(
-                h3_id,
-                key,
-                height,
-                f"H3 node {h3_id}",
-                workflow,
-                allow_replace_link=True,
-            )
-            break
+    res_info = configure_resolution_selector(
+        workflow=workflow,
+        h3_id=h3_id,
+        ratio_w=ratio_w,
+        ratio_h=ratio_h,
+        width=width,
+        height=height,
+    )
 
     h3_inputs = workflow[h3_id].get("inputs", {})
     for key in ("length", "duration"):
@@ -412,8 +495,6 @@ def configure_workflow(
         current = h3_inputs[key]
         target_id = linked_node_id(current)
 
-        # If linked to a ComfyMathExpression (e.g. 105:107), feed seconds into
-        # its PrimitiveFloat (e.g. 105:111). Otherwise write frame_count directly.
         if target_id and node_class(workflow.get(target_id, {})) == "ComfyMathExpression":
             set_workflow_widget(
                 h3_id,
@@ -435,7 +516,7 @@ def configure_workflow(
     else:
         raise RuntimeError(f"Could not find 'length' or 'duration' in H3 node {h3_id}.")
 
-    return workflow
+    return workflow, res_info
 
 
 # =============================================================================
@@ -695,13 +776,20 @@ def process_one_image(image_path: Path, base_workflow: dict[str, Any]) -> bool:
     try:
         ratio_w, ratio_h, identifier = parse_image_name(image_path)
         prompt_path, duration, prompt = find_prompt(identifier)
-        width, height = dimensions_for_ratio(ratio_w, ratio_h)
+        width, height = dimensions_for_megapixels(ratio_w, ratio_h)
         frame_count = seconds_to_h3_frames(duration)
 
         log.info("=" * 68)
         log.info("Image: %s", image_path.name)
         log.info("Identifier: %s", identifier)
-        log.info("Aspect ratio: %s:%s -> %s x %s", ratio_w, ratio_h, width, height)
+        log.info(
+            "Aspect ratio: %s:%s -> ~%s x %s (@ %.2f MP)",
+            ratio_w,
+            ratio_h,
+            width,
+            height,
+            TARGET_MEGAPIXELS,
+        )
         log.info("Prompt file: %s", prompt_path.name)
         log.info(
             "Duration requested: %ss; H3 frames: %s (~%.2fs)",
@@ -712,15 +800,18 @@ def process_one_image(image_path: Path, base_workflow: dict[str, Any]) -> bool:
 
         uploaded_name = upload_image(image_path)
 
-        workflow = configure_workflow(
+        workflow, res_info = configure_workflow(
             base_workflow=base_workflow,
             uploaded_image_name=uploaded_name,
             prompt=prompt,
+            ratio_w=ratio_w,
+            ratio_h=ratio_h,
             width=width,
             height=height,
             duration_seconds=duration,
             frame_count=frame_count,
         )
+        log.info("Resolution config: %s", res_info)
 
         prompt_id = submit_workflow(workflow)
         log.info("Submitted to ComfyUI. Prompt ID: %s", prompt_id)

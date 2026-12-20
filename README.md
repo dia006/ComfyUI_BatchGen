@@ -233,7 +233,7 @@ Confirm the frame-count convention and frame rate against the version of the H3 
 
 ## 8\. Install Python dependencies
 
-Open a terminal in the `batch_generator` directory and run:
+Open a terminal in the `.` directory and run:
 
 ```
 python -m pip install requests

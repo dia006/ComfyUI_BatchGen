@@ -13,7 +13,6 @@ import time
 import uuid
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlencode
 
 import requests
 
@@ -41,7 +40,6 @@ DEFAULT_DURATION_SECONDS = 10
 FPS = 24
 
 # Keep the short edge at 768px. Both dimensions are rounded to multiples of 32.
-# This preserves the requested ratio as closely as the model's grid allows.
 SHORT_EDGE_PIXELS = 768
 DIMENSION_MULTIPLE = 32
 
@@ -50,7 +48,6 @@ DIMENSION_MULTIPLE = 32
 DELETE_IMAGE_AFTER_SUCCESS = False
 
 # Optional explicit ComfyUI API node IDs. Leave as None for auto-detection.
-# These are the IDs (keys) in workflow_api.json, not the UI node titles.
 H3_NODE_ID: str | None = None
 IMAGE_NODE_ID: str | None = None
 
@@ -110,10 +107,7 @@ def parse_image_name(image_path: Path) -> tuple[int, int, str]:
 
 
 def dimensions_for_ratio(ratio_w: int, ratio_h: int) -> tuple[int, int]:
-    """
-    Calculate dimensions with the requested aspect ratio, short edge 768px,
-    and each dimension rounded to a multiple of 32.
-    """
+    """Calculate dimensions with requested aspect ratio, 768px short edge, mod 32."""
     if ratio_w >= ratio_h:
         raw_w = SHORT_EDGE_PIXELS * ratio_w / ratio_h
         raw_h = SHORT_EDGE_PIXELS
@@ -127,9 +121,7 @@ def dimensions_for_ratio(ratio_w: int, ratio_h: int) -> tuple[int, int]:
             int(round(value / DIMENSION_MULTIPLE) * DIMENSION_MULTIPLE),
         )
 
-    width = round_to_multiple(raw_w)
-    height = round_to_multiple(raw_h)
-    return width, height
+    return round_to_multiple(raw_w), round_to_multiple(raw_h)
 
 
 def read_prompt_file(path: Path) -> str:
@@ -140,13 +132,7 @@ def read_prompt_file(path: Path) -> str:
 
 
 def find_prompt(identifier: str) -> tuple[Path, int, str]:
-    """
-    Select the prompt for an image.
-
-    Per-image duration-prefixed prompt wins, then per-image plain prompt,
-    then input/scene.txt, then batch_generator/scene.txt.
-    """
-    # A duration-prefixed prompt such as 10s_scene001.txt.
+    """Select the prompt for an image."""
     duration_matches: list[tuple[int, Path]] = []
     for candidate in INPUT_DIR.glob("*.txt"):
         match = DURATION_PROMPT_RE.match(candidate.stem)
@@ -165,16 +151,10 @@ def find_prompt(identifier: str) -> tuple[Path, int, str]:
             raise ValueError(f"Invalid duration in filename: {prompt_path.name}")
         return prompt_path, duration, read_prompt_file(prompt_path)
 
-    # A plain per-image prompt such as scene001.txt.
     plain_prompt = INPUT_DIR / f"{identifier}.txt"
     if plain_prompt.is_file():
-        return (
-            plain_prompt,
-            DEFAULT_DURATION_SECONDS,
-            read_prompt_file(plain_prompt),
-        )
+        return plain_prompt, DEFAULT_DURATION_SECONDS, read_prompt_file(plain_prompt)
 
-    # Shared prompt in input/ takes precedence over the default prompt.
     shared_input_prompt = INPUT_DIR / "scene.txt"
     if shared_input_prompt.is_file():
         return (
@@ -183,7 +163,6 @@ def find_prompt(identifier: str) -> tuple[Path, int, str]:
             read_prompt_file(shared_input_prompt),
         )
 
-    # Default shared prompt beside main.py.
     if DEFAULT_PROMPT_FILE.is_file():
         return (
             DEFAULT_PROMPT_FILE,
@@ -203,10 +182,7 @@ def find_prompt(identifier: str) -> tuple[Path, int, str]:
 # =============================================================================
 
 def seconds_to_h3_frames(seconds: int) -> int:
-    """
-    H3 accepts frame lengths on the 17*k+5 grid, at 24 fps.
-    Round UP so the generated clip is never shorter than requested.
-    """
+    """H3 accepts frame lengths on the 17*k+5 grid at 24 fps, rounded UP."""
     requested_frames = seconds * FPS
     return 17 * math.ceil((requested_frames - 5) / 17) + 5
 
@@ -236,6 +212,12 @@ def node_class(node: dict[str, Any]) -> str:
     return str(node.get("class_type", ""))
 
 
+def linked_node_id(value: Any) -> str | None:
+    if isinstance(value, (list, tuple)) and value:
+        return str(value[0])
+    return None
+
+
 def find_h3_node(workflow: dict[str, Any]) -> str:
     if H3_NODE_ID is not None:
         if H3_NODE_ID not in workflow:
@@ -255,20 +237,11 @@ def find_h3_node(workflow: dict[str, Any]) -> str:
             if "minimax" in node_class(node).lower()
         ]
         raise RuntimeError(
-            "Could not uniquely identify the native MiniMax H3 Image to Video "
-            "node (expected class_type 'MiniMaxH3ImageToVideo'). "
-            f"MiniMax nodes found: {found or 'none'}. "
-            "Set H3_NODE_ID near the top of main.py to the correct API node ID."
+            "Could not uniquely identify MiniMaxH3ImageToVideo. "
+            f"MiniMax nodes found: {found or 'none'}."
         )
 
     return candidates[0]
-
-
-def linked_node_id(value: Any) -> str | None:
-    # ComfyUI API links are usually [node_id, output_index].
-    if isinstance(value, (list, tuple)) and value:
-        return str(value[0])
-    return None
 
 
 def find_image_node(workflow: dict[str, Any], h3_node_id: str) -> str:
@@ -283,11 +256,9 @@ def find_image_node(workflow: dict[str, Any], h3_node_id: str) -> str:
     first_frame_link = linked_node_id(h3_inputs.get("first_frame"))
 
     if first_frame_link and first_frame_link in workflow:
-        linked_node = workflow[first_frame_link]
-        if node_class(linked_node) == "LoadImage":
+        if node_class(workflow[first_frame_link]) == "LoadImage":
             return first_frame_link
 
-    # Fallback: identify a unique LoadImage node.
     candidates = [
         node_id
         for node_id, node in workflow.items()
@@ -299,18 +270,57 @@ def find_image_node(workflow: dict[str, Any], h3_node_id: str) -> str:
 
     raise RuntimeError(
         "Could not identify the LoadImage node feeding MiniMax H3 first_frame. "
-        f"Found LoadImage nodes: {candidates or 'none'}. "
-        "Make sure the H3 node's first_frame is connected to a LoadImage node, "
-        "or set IMAGE_NODE_ID near the top of main.py."
+        f"Found LoadImage nodes: {candidates or 'none'}."
     )
 
 
+def resolve_primitive_target(
+    workflow: dict[str, Any],
+    node_id: str,
+    visited: set[str] | None = None,
+) -> tuple[str, str] | None:
+    """Trace a node graph to a Primitive* node's value input, if present."""
+    if visited is None:
+        visited = set()
+    if node_id in visited or node_id not in workflow:
+        return None
+    visited.add(node_id)
+
+    node = workflow[node_id]
+    cls = node_class(node)
+    inputs = node.get("inputs", {})
+
+    if cls.startswith("Primitive"):
+        if "value" in inputs:
+            return node_id, "value"
+        if inputs:
+            return node_id, next(iter(inputs.keys()))
+
+    # Common math expression wiring: values.a -> PrimitiveFloat
+    if cls == "ComfyMathExpression":
+        for key in ("values.a", "a"):
+            link_id = linked_node_id(inputs.get(key))
+            if link_id:
+                resolved = resolve_primitive_target(workflow, link_id, visited)
+                if resolved:
+                    return resolved
+
+    return None
+
+
 def set_workflow_widget(
-    node: dict[str, Any],
+    node_id: str,
     input_name: str,
     value: Any,
     node_description: str,
+    workflow: dict[str, Any],
+    *,
+    allow_replace_link: bool = False,
 ) -> None:
+    node = workflow.get(node_id)
+    if not node:
+        raise RuntimeError(f"{node_description} (ID: {node_id}) not found in workflow.")
+
     inputs = node.setdefault("inputs", {})
     if input_name not in inputs:
         raise RuntimeError(
@@ -320,14 +330,21 @@ def set_workflow_widget(
 
     current = inputs[input_name]
 
-    # A list/tuple means this input is linked to another node. Do not silently
-    # overwrite a link: this would break the workflow graph.
-    if isinstance(current, (list, tuple)):
+    if isinstance(current, list) and len(current) == 2:
+        target_id = str(current[0])
+        primitive = resolve_primitive_target(workflow, target_id)
+        if primitive is not None:
+            prim_id, prim_input = primitive
+            workflow[prim_id].setdefault("inputs", {})[prim_input] = value
+            return
+
+        if allow_replace_link:
+            inputs[input_name] = value
+            return
+
         raise RuntimeError(
-            f"{node_description}.{input_name} is connected to another node. "
-            "This implementation expects prompt/width/height/length to be "
-            "unlinked widget inputs on the MiniMax H3 node. Disconnect those "
-            "inputs in the workflow, export again, and retry."
+            f"Could not trace the link for {node_description}.{input_name} "
+            f"({target_id}: {node_class(workflow.get(target_id, {}))}) to a source input."
         )
 
     inputs[input_name] = value
@@ -339,6 +356,7 @@ def configure_workflow(
     prompt: str,
     width: int,
     height: int,
+    duration_seconds: int,
     frame_count: int,
 ) -> dict[str, Any]:
     workflow = copy.deepcopy(base_workflow)
@@ -346,17 +364,76 @@ def configure_workflow(
     h3_id = find_h3_node(workflow)
     image_id = find_image_node(workflow, h3_id)
 
-    image_node = workflow[image_id]
-    h3_node = workflow[h3_id]
-
     set_workflow_widget(
-        image_node, "image", uploaded_image_name, f"LoadImage node {image_id}"
+        image_id,
+        "image",
+        uploaded_image_name,
+        f"LoadImage node {image_id}",
+        workflow,
     )
 
-    set_workflow_widget(h3_node, "prompt", prompt, f"H3 node {h3_id}")
-    set_workflow_widget(h3_node, "width", width, f"H3 node {h3_id}")
-    set_workflow_widget(h3_node, "height", height, f"H3 node {h3_id}")
-    set_workflow_widget(h3_node, "length", frame_count, f"H3 node {h3_id}")
+    set_workflow_widget(
+        h3_id,
+        "prompt",
+        prompt,
+        f"H3 node {h3_id}",
+        workflow,
+    )
+
+    for key in ("width", "aspect_width"):
+        if key in workflow[h3_id].get("inputs", {}):
+            set_workflow_widget(
+                h3_id,
+                key,
+                width,
+                f"H3 node {h3_id}",
+                workflow,
+                allow_replace_link=True,
+            )
+            break
+
+    for key in ("height", "aspect_height"):
+        if key in workflow[h3_id].get("inputs", {}):
+            set_workflow_widget(
+                h3_id,
+                key,
+                height,
+                f"H3 node {h3_id}",
+                workflow,
+                allow_replace_link=True,
+            )
+            break
+
+    h3_inputs = workflow[h3_id].get("inputs", {})
+    for key in ("length", "duration"):
+        if key not in h3_inputs:
+            continue
+
+        current = h3_inputs[key]
+        target_id = linked_node_id(current)
+
+        # If linked to a ComfyMathExpression (e.g. 105:107), feed seconds into
+        # its PrimitiveFloat (e.g. 105:111). Otherwise write frame_count directly.
+        if target_id and node_class(workflow.get(target_id, {})) == "ComfyMathExpression":
+            set_workflow_widget(
+                h3_id,
+                key,
+                float(duration_seconds),
+                f"H3 node {h3_id}",
+                workflow,
+            )
+        else:
+            set_workflow_widget(
+                h3_id,
+                key,
+                frame_count,
+                f"H3 node {h3_id}",
+                workflow,
+                allow_replace_link=True,
+            )
+        break
+    else:
+        raise RuntimeError(f"Could not find 'length' or 'duration' in H3 node {h3_id}.")
 
     return workflow
 
@@ -454,20 +531,16 @@ def wait_for_job(prompt_id: str) -> dict[str, Any]:
     while True:
         if time.monotonic() - start > JOB_TIMEOUT_SECONDS:
             raise TimeoutError(
-                f"Job {prompt_id} exceeded timeout of "
-                f"{JOB_TIMEOUT_SECONDS} seconds."
+                f"Job {prompt_id} exceeded timeout of {JOB_TIMEOUT_SECONDS} seconds."
             )
 
         job = get_history(prompt_id)
-
         if job is not None:
             status = job.get("status", {})
             status_string = str(status.get("status_str", "")).lower()
 
             if status_string in {"error", "failed"}:
-                raise RuntimeError(
-                    f"ComfyUI reported job failure: {status}"
-                )
+                raise RuntimeError(f"ComfyUI reported job failure: {status}")
 
             if status.get("completed") is True:
                 return job
@@ -483,11 +556,6 @@ VIDEO_EXTENSIONS = {".mp4", ".webm", ".mkv", ".mov", ".avi", ".gif"}
 
 
 def collect_video_file_records(job: dict[str, Any]) -> list[dict[str, str]]:
-    """
-    Find video file records in ComfyUI history output objects.
-    Standard SaveVideo nodes usually expose a 'videos' list; some nodes use
-    'gifs' or 'files'. Only records with a video extension are accepted.
-    """
     found: list[dict[str, str]] = []
     outputs = job.get("outputs", {})
 
@@ -495,7 +563,7 @@ def collect_video_file_records(job: dict[str, Any]) -> list[dict[str, str]]:
         if not isinstance(node_output, dict):
             continue
 
-        for output_key in ("videos", "gifs", "files"):
+        for output_key in ("videos", "gifs", "files", "images"):
             records = node_output.get(output_key, [])
             if not isinstance(records, list):
                 continue
@@ -519,7 +587,6 @@ def collect_video_file_records(job: dict[str, Any]) -> list[dict[str, str]]:
                     }
                 )
 
-    # Preserve order but remove duplicate file records.
     unique: list[dict[str, str]] = []
     seen: set[tuple[str, str, str]] = set()
     for item in found:
@@ -566,26 +633,22 @@ def download_video(record: dict[str, str], destination: Path) -> None:
 
 def save_job_videos(job: dict[str, Any], identifier: str) -> list[Path]:
     records = collect_video_file_records(job)
-
     if not records:
         raise RuntimeError(
             "ComfyUI marked the job completed, but no video file was found "
-            "in history.outputs. Check that the workflow contains a video "
-            "saving node and that its output appears under videos/gifs/files."
+            "in history.outputs."
         )
 
     saved: list[Path] = []
-
     for index, record in enumerate(records, start=1):
         source_suffix = Path(record["filename"]).suffix.lower() or ".mp4"
-        if len(records) == 1:
-            output_name = f"{identifier}{source_suffix}"
-        else:
-            output_name = f"{identifier}_{index:02d}{source_suffix}"
-
+        output_name = (
+            f"{identifier}{source_suffix}"
+            if len(records) == 1
+            else f"{identifier}_{index:02d}{source_suffix}"
+        )
         destination = OUTPUT_DIR / output_name
 
-        # Avoid overwriting an earlier successful result.
         if destination.exists():
             stamp = time.strftime("%Y%m%d_%H%M%S")
             destination = OUTPUT_DIR / f"{identifier}_{stamp}_{index:02d}{source_suffix}"
@@ -628,14 +691,7 @@ def move_failed_image(image_path: Path) -> None:
     log.warning("Moved failed image to: %s", destination)
 
 
-def process_one_image(
-    image_path: Path,
-    base_workflow: dict[str, Any],
-) -> bool:
-    """
-    Returns True only when the video was downloaded and the source image
-    was successfully archived/deleted.
-    """
+def process_one_image(image_path: Path, base_workflow: dict[str, Any]) -> bool:
     try:
         ratio_w, ratio_h, identifier = parse_image_name(image_path)
         prompt_path, duration, prompt = find_prompt(identifier)
@@ -662,6 +718,7 @@ def process_one_image(
             prompt=prompt,
             width=width,
             height=height,
+            duration_seconds=duration,
             frame_count=frame_count,
         )
 
@@ -675,10 +732,7 @@ def process_one_image(
         if not saved_videos:
             raise RuntimeError("No output videos were saved.")
 
-        # Only remove/archive the image after the output has been downloaded
-        # and verified to be non-empty.
         archive_or_delete_image(image_path)
-
         log.info("SUCCESS: %s", image_path.name)
         return True
 
@@ -703,7 +757,6 @@ def main() -> int:
     try:
         check_comfyui()
         base_workflow = load_workflow()
-        # Validate node discovery before starting the batch.
         h3_id = find_h3_node(base_workflow)
         image_id = find_image_node(base_workflow, h3_id)
         log.info("Using H3 node ID %s and LoadImage node ID %s", h3_id, image_id)
@@ -730,13 +783,10 @@ def main() -> int:
     failed = 0
 
     for image_path in images:
-        # Reload the workflow for each image so each job starts from the
-        # original exported API workflow, not a previously modified copy.
         if not image_path.exists():
             continue
 
-        ok = process_one_image(image_path, base_workflow)
-        if ok:
+        if process_one_image(image_path, base_workflow):
             succeeded += 1
         else:
             failed += 1

@@ -92,11 +92,11 @@ DURATION_PROMPT_RE = re.compile(r"^(?P<seconds>\d+)s_(?P<id>.+)$")
 ASPECT_RATIO_PRESETS: dict[tuple[int, int], str] = {
     (1, 1): "1:1 (Square)",
     (3, 4): "3:4 (Portrait Standard)",
-    (4, 3): "4:3 (Landscape Standard)",
-    (9, 16): "9:16 (Portrait)",
-    (16, 9): "16:9 (Landscape)",
-    (2, 3): "2:3 (Portrait)",
-    (3, 2): "3:2 (Landscape)",
+    (4, 3): "4:3 (Standard)",
+    (9, 16): "9:16 (Portrait Widescreen)",
+    (16, 9): "16:9 (Widescreen)",
+    (2, 3): "2:3 (Portrait Photo)",
+    (3, 2): "3:2 (Photo)",
     (21, 9): "21:9 (Ultrawide)",
 }
 
@@ -571,7 +571,6 @@ def upload_image(image_path: Path) -> str:
     name = data["name"]
     return f"{subfolder}/{name}" if subfolder else name
 
-
 def submit_workflow(workflow: dict[str, Any]) -> str:
     payload = {
         "prompt": workflow,
@@ -583,7 +582,14 @@ def submit_workflow(workflow: dict[str, Any]) -> str:
         json=payload,
         timeout=REQUEST_TIMEOUT_SECONDS,
     )
-    response.raise_for_status()
+    if not response.ok:
+        log.error(
+            "ComfyUI /prompt rejected payload (HTTP %s): %s",
+            response.status_code,
+            response.text,
+        )
+        response.raise_for_status()
+
     data = response.json()
 
     if data.get("node_errors"):

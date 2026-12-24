@@ -778,7 +778,7 @@ def move_failed_image(image_path: Path) -> None:
     log.warning("Moved failed image to: %s", destination)
 
 
-def process_one_image(image_path: Path, base_workflow: dict[str, Any]) -> bool:
+def process_one_image(image_path: Path, base_workflow: dict[str, Any], total_images, index) -> bool:
     try:
         ratio_w, ratio_h, identifier = parse_image_name(image_path)
         prompt_path, duration, prompt = find_prompt(identifier)
@@ -786,7 +786,7 @@ def process_one_image(image_path: Path, base_workflow: dict[str, Any]) -> bool:
         frame_count = seconds_to_h3_frames(duration)
 
         log.info("=" * 68)
-        log.info("Image: %s", image_path.name)
+        log.info("Image: %s (%d/%d)", image_path.name, index, total_images)
         log.info("Identifier: %s", identifier)
         log.info(
             "Aspect ratio: %s:%s -> ~%s x %s (@ %.2f MP)",
@@ -874,16 +874,18 @@ def main() -> int:
         log.info("No images found in %s. Nothing to do.", INPUT_DIR)
         return 0
 
-    log.info("Found %d image(s). Starting sequential generation.", len(images))
+    total_images = len(images)
+
+    log.info("Found %d image(s). Starting sequential generation.", total_images)
 
     succeeded = 0
     failed = 0
 
-    for image_path in images:
+    for index, image_path in enumerate(images, start=1):
         if not image_path.exists():
             continue
 
-        if process_one_image(image_path, base_workflow):
+        if process_one_image(image_path, base_workflow, total_images, index):
             succeeded += 1
         else:
             failed += 1
